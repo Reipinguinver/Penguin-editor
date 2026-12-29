@@ -1,8 +1,8 @@
-import json, os, re, subprocess, sys, tempfile
+import base64, ctypes, io, json, math, os, re, subprocess, sys, tempfile
 import imageio_ffmpeg
-from PySide6.QtCore import QRectF, Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QShortcut
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtCore import QElapsedTimer, QRectF, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QImage, QKeySequence, QPixmap, QPainter, QPainterPath, QPalette, QPen, QShortcut
+from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import *
 
@@ -19,6 +19,33 @@ def probe(path):
         return None
     h, mi, s = m.groups()
     return int(h) * 3600 + int(mi) * 60 + float(s), "Audio:" in err
+
+AUDIO_EXT = (".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac")
+
+def audio_length(path):
+    err = subprocess.run([FFMPEG, "-hide_banner", "-i", path], capture_output=True,
+                         text=True, encoding="utf-8", errors="ignore", creationflags=NOWIN).stderr
+    m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", err)
+    return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m and "Audio:" in err else 0
+
+def tool_icon(kind):
+    pix = QPixmap(40, 40)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(QPen(QColor("#e4e7ec"), 3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    lines = {"in": [(16, 8, 10, 8), (10, 8, 10, 32), (10, 32, 16, 32), (19, 20, 32, 20)],
+             "out": [(24, 8, 30, 8), (30, 8, 30, 32), (30, 32, 24, 32), (8, 20, 21, 20)],
+             "split": [(20, 5, 20, 35), (8, 12, 14, 20), (14, 20, 8, 28), (32, 12, 26, 20), (26, 20, 32, 28)],
+             "copy": [(8, 8, 26, 8), (8, 8, 8, 26), (14, 14, 33, 14), (33, 14, 33, 33), (33, 33, 14, 33), (14, 33, 14, 14)],
+             "trash": [(9, 11, 31, 11), (16, 7, 24, 7), (12, 11, 14, 34), (14, 34, 26, 34), (26, 34, 28, 11)],
+             "start": [(10, 9, 10, 31), (30, 9, 16, 20), (16, 20, 30, 31), (30, 31, 30, 9)],
+             "play": [(13, 8, 31, 20), (31, 20, 13, 32), (13, 32, 13, 8)],
+             "pause": [(14, 9, 14, 31), (26, 9, 26, 31)]}[kind]
+    for line in lines:
+        p.drawLine(*line)
+    p.end()
+    return QIcon(pix)
 
 def text_png(text, w, h, path):
     img = QImage(w, h, QImage.Format_ARGB32)
@@ -39,14 +66,81 @@ def text_png(text, w, h, path):
     p.end()
     img.save(path)
 
+ICON_B64 = (
+    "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"
+)
+
+def icon_pixmap(size=256):
+    pix = QPixmap()
+    pix.loadFromData(base64.b64decode(ICON_B64))
+    mode = Qt.FastTransformation if size >= pix.width() else Qt.SmoothTransformation
+    return pix.scaled(size, size, Qt.KeepAspectRatio, mode)
+
+def make_assets():
+    """Usado pelo GitHub Actions: cria o icon.ico e o splash.png."""
+    from PIL import Image, ImageDraw
+    logo = Image.open(io.BytesIO(base64.b64decode(ICON_B64))).convert("RGBA")
+    sizes = [16, 24, 32, 48, 64, 128, 256]
+    frames = [logo.resize((n, n), Image.NEAREST if n >= logo.width else Image.LANCZOS) for n in sizes]
+    frames[-1].save("icon.ico", sizes=[(n, n) for n in sizes], append_images=frames[:-1])
+    splash = Image.new("RGB", (480, 320), "#1c1e22")
+    mark = logo.resize((200, 200), Image.LANCZOS)
+    splash.paste(mark, (140, 40), mark)
+    ImageDraw.Draw(splash).rectangle((0, 312, 480, 320), fill="#ff7a2f")
+    splash.save("splash.png")
+
+class Loading(QWidget):
+    def __init__(self):
+        super().__init__(None, Qt.SplashScreen | Qt.FramelessWindowHint)
+        self.setFixedSize(480, 320)
+        self.logo, self.clock = icon_pixmap(180), QElapsedTimer()
+        self.clock.start()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.update)
+        self.timer.start(16)
+        self.move(QApplication.primaryScreen().geometry().center() - self.rect().center())
+
+    def paintEvent(self, _):
+        t = self.clock.elapsed() / 1000
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor("#1c1e22"))
+        p.setOpacity(min(1.0, t * 2))
+        p.drawPixmap(150, 25 + int(math.sin(t * 4) * 8), self.logo)
+        p.setPen(QColor("#e4e7ec"))
+        p.setFont(QFont("Segoe UI", 16, QFont.Bold))
+        p.drawText(QRectF(0, 220, 480, 30), Qt.AlignCenter, "Penguin Editor")
+        p.setFont(QFont("Segoe UI", 10))
+        p.drawText(QRectF(0, 250, 480, 24), Qt.AlignCenter, "Carregando" + "." * (int(t * 3) % 4))
+        p.fillRect(90, 290, 300, 6, QColor("#32363d"))
+        p.fillRect(90, 290, int(300 * min(1.0, t / 2.2)), 6, QColor("#ff7a2f"))
+
 class Export(QThread):
     progress = Signal(int)
     done = Signal(str)
 
-    def __init__(self, clips, size, music, music_vol, out):
+    def __init__(self, clips, size, sounds, out):
         super().__init__()
-        self.clips, self.size, self.music = clips, size, music
-        self.music_vol, self.out, self.proc, self.stop = music_vol, out, None, False
+        self.clips, self.size, self.sounds = clips, size, sounds
+        self.out, self.proc, self.stop = out, None, False
 
     def run_ff(self, args):
         if self.stop:
@@ -103,10 +197,16 @@ class Export(QThread):
                 with open(lst, "w", encoding="utf-8") as fh:
                     fh.writelines(f"file '{os.path.basename(p)}'\n" for p in parts)
                 args = ["-f", "concat", "-safe", "0", "-i", lst]
-                if self.music:
-                    args += ["-stream_loop", "-1", "-i", self.music, "-filter_complex",
-                             f"[1:a]volume={self.music_vol/100}[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
-                             "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-shortest"]
+                if self.sounds:
+                    graph, names = [], "[0:a]"
+                    for k, a in enumerate(self.sounds, 1):
+                        args += ["-i", a["path"]]
+                        graph.append(f"[{k}:a]atrim=0:{a['length']},asetpts=PTS-STARTPTS,"
+                                     f"aresample=48000,volume={a['vol']/100},adelay={int(a['at']*1000)}:all=1[s{k}]")
+                        names += f"[s{k}]"
+                    graph.append(f"{names}amix=inputs={len(self.sounds)+1}:duration=first:normalize=0[a]")
+                    args += ["-filter_complex", ";".join(graph), "-map", "0:v", "-map", "[a]",
+                             "-c:v", "copy", "-c:a", "aac"]
                 else:
                     args += ["-c", "copy"]
                 self.run_ff(args + [self.out])
@@ -133,55 +233,97 @@ QProgressBar::chunk {background:#ff7a2f;border-radius:6px}
 """
 
 class Timeline(QWidget):
-    clicked = Signal(int, float)
-
     def __init__(self, editor):
         super().__init__()
-        self.ed, self.pps, self.playhead = editor, 60, 0.0
-        self.setMinimumHeight(130)
+        self.ed, self.pps, self.playhead, self.drag = editor, 60, 0.0, None
+        self.setMouseTracking(True)
+
+    def clip_rects(self):
+        x = 90.0
+        for c in self.ed.clips:
+            w = (c["end"] - c["start"]) / c["speed"] * self.pps
+            yield QRectF(x, 30, w, 46)
+            x += w
+
+    def sound_rect(self, i):
+        a = self.ed.sounds[i]
+        return QRectF(90 + a["at"] * self.pps, 84 + i * 36, a["length"] * self.pps, 30)
 
     def refresh(self):
-        self.setMinimumWidth(int(90 + self.ed.total_time() * self.pps + 100))
+        end = max([self.ed.total_time()] + [a["at"] + a["length"] for a in self.ed.sounds])
+        self.setMinimumSize(int(190 + end * self.pps), 124 + 36 * len(self.ed.sounds))
         self.update()
+
+    def block(self, p, r, color, chosen, name, right=""):
+        r = r.adjusted(1, 0, -1, 0)
+        p.setPen(QPen(QColor("white"), 2) if chosen else Qt.NoPen)
+        p.setBrush(QColor(color))
+        p.drawRoundedRect(r, 6, 6)
+        p.setPen(QColor("white"))
+        inner = r.adjusted(8, 0, -8, 0)
+        p.drawText(inner, Qt.AlignVCenter | Qt.AlignLeft, name)
+        if inner.width() > 160:
+            p.drawText(inner, Qt.AlignVCenter | Qt.AlignRight, right)
 
     def paintEvent(self, _):
         p = QPainter(self)
         p.fillRect(self.rect(), QColor("#1c1e22"))
         p.setPen(QColor("#8f96a1"))
         step = max(1, int(60 / self.pps + 0.99))
-        for s in range(0, int((self.width() - 90) / self.pps) + 1, step):
-            x = 90 + int(s * self.pps)
-            p.drawText(x + 2, 15, f"{s // 60}:{s % 60:02d}")
-            p.drawLine(x, 18, x, 24)
-        p.drawText(10, 58, "▶ Vídeo")
-        p.drawText(10, 104, "♪ Música")
-        x = 90.0
-        for i, c in enumerate(self.ed.clips):
-            w = (c["end"] - c["start"]) / c["speed"] * self.pps
-            r = QRectF(x + 1, 32, max(w - 2, 2), 42)
-            p.setPen(QPen(QColor("#ffffff"), 2) if i == self.ed.row else Qt.NoPen)
-            p.setBrush(QColor("#ff7a2f" if i == self.ed.row else "#9a5430"))
-            p.drawRoundedRect(r, 6, 6)
-            p.setPen(QColor("white"))
-            p.drawText(r.adjusted(6, 0, -4, 0), Qt.AlignVCenter, os.path.basename(c["path"]))
-            x += w
-        if self.ed.music and self.ed.clips:
-            p.fillRect(QRectF(90, 84, x - 90, 30), QColor("#2a9d8f"))
-            p.drawText(96, 104, os.path.basename(self.ed.music))
-        head = int(90 + self.playhead * self.pps)
+        for t in range(0, int((self.width() - 90) / self.pps) + 1, step):
+            x = 90 + int(t * self.pps)
+            p.drawText(x + 3, 15, f"{t // 60}:{t % 60:02d}")
+            p.drawLine(x, 18, x, 26)
+        p.drawText(12, 58, "Vídeo")
+        for i, (c, r) in enumerate(zip(self.ed.clips, self.clip_rects())):
+            chosen = self.ed.sound < 0 and i == self.ed.row
+            self.block(p, r, "#ff7a2f" if chosen else "#9a5430", chosen, os.path.basename(c["path"]))
+        for i, a in enumerate(self.ed.sounds):
+            p.setPen(QColor("#8f96a1"))
+            p.drawText(12, 104 + i * 36, f"Som {i + 1}")
+            end = a["at"] + a["length"]
+            self.block(p, self.sound_rect(i), "#2a9d8f", i == self.ed.sound,
+                       os.path.basename(a["path"]), f"fim {int(end // 60)}:{end % 60:04.1f}")
         p.setPen(QPen(QColor("#ff5d3a"), 2))
-        p.drawLine(head, 0, head, self.height())
+        x = int(90 + self.playhead * self.pps)
+        p.drawLine(x, 0, x, self.height())
 
     def mousePressEvent(self, e):
-        t, acc = max(0, (e.position().x() - 90) / self.pps), 0.0
-        for i, c in enumerate(self.ed.clips):
-            d = (c["end"] - c["start"]) / c["speed"]
-            if t < acc + d:
-                self.clicked.emit(i, c["start"] + (t - acc) * c["speed"])
+        pos = e.position()
+        for i, a in enumerate(self.ed.sounds):
+            r = self.sound_rect(i)
+            if r.contains(pos):
+                self.ed.snapshot()
+                self.ed.sound = i
+                mode = "trim" if r.right() - pos.x() < 10 else "move"
+                self.drag = (mode, i, (pos.x() - r.left()) / self.pps)
+                self.ed.show_sound()
                 return
-            acc += d
+        self.drag = ("seek", 0, 0)
+        self.ed.seek((pos.x() - 90) / self.pps)
 
-    mouseMoveEvent = mousePressEvent
+    def mouseMoveEvent(self, e):
+        x = e.position().x()
+        if not self.drag:
+            edge = any(self.sound_rect(i).contains(e.position()) and self.sound_rect(i).right() - x < 10
+                       for i in range(len(self.ed.sounds)))
+            self.setCursor(Qt.SizeHorCursor if edge else Qt.ArrowCursor)
+            return
+        mode, i, grab = self.drag
+        t = (x - 90) / self.pps
+        if mode == "seek":
+            self.ed.seek(t)
+            return
+        a = self.ed.sounds[i]
+        if mode == "move":
+            a["at"] = max(0.0, t - grab)
+        else:
+            a["length"] = max(0.2, min(a["duration"], t - a["at"]))
+        self.ed.show_sound()
+
+    def mouseReleaseEvent(self, _):
+        self.drag = None
+        self.refresh()
 
 class Editor(QMainWindow):
     def __init__(self):
@@ -189,7 +331,8 @@ class Editor(QMainWindow):
         self.setWindowTitle("Penguin Editor")
         self.resize(1280, 780)
         self.setAcceptDrops(True)
-        self.clips, self.row, self.music, self.job = [], -1, "", None
+        self.clips, self.row, self.job = [], -1, None
+        self.sounds, self.sound, self.players, self.playing = [], -1, {}, False
         self.loading, self.pending, self.history, self.future, self.last = False, None, [], [], None
         root = QWidget()
         self.setCentralWidget(root)
@@ -198,7 +341,10 @@ class Editor(QMainWindow):
         main.setSpacing(4)
 
         head = self.panel(main, QHBoxLayout)
-        head.addWidget(QLabel("🐧 <b>Penguin Editor</b>"))
+        logo = QLabel()
+        logo.setPixmap(icon_pixmap(28))
+        head.addWidget(logo)
+        head.addWidget(QLabel("<b>Penguin Editor</b>"))
         head.addStretch()
         for name, fn in [("Abrir", self.open_project), ("Salvar", self.save_project),
                          ("↶ Desfazer", self.undo), ("↷ Refazer", self.redo)]:
@@ -221,25 +367,28 @@ class Editor(QMainWindow):
         self.library.itemDoubleClicked.connect(lambda it: self.load([it.toolTip()]))
         left.addWidget(self.library)
         left.addWidget(self.label("Duplo clique adiciona à timeline"))
-        self.music_btn = self.button("♪ Música de fundo", self.pick_music)
-        left.addWidget(self.music_btn)
-        left.addWidget(self.button("Remover música", self.clear_music))
-        self.music_vol = QSpinBox()
-        self.music_vol.setRange(0, 200)
-        self.music_vol.setValue(30)
-        self.music_vol.setPrefix("Volume da música: ")
-        self.music_vol.setSuffix(" %")
-        left.addWidget(self.music_vol)
-
+        left.addWidget(self.button("♪ Adicionar sons", self.add_sounds, True))
         mid = QVBoxLayout()
         top.addLayout(mid, 1)
         video = QVideoWidget()
         mid.addWidget(video, 1)
         self.player, self.audio = QMediaPlayer(), QAudioOutput()
         self.player.setAudioOutput(self.audio)
+        self.devices = QMediaDevices(self)
+        self.devices.audioOutputsChanged.connect(self.use_default_device)
+        self.use_default_device()
         self.player.setVideoOutput(video)
         self.player.positionChanged.connect(self.tick)
         self.player.mediaStatusChanged.connect(self.media_status)
+        transport = QHBoxLayout()
+        mid.addLayout(transport)
+        self.time = QLabel()
+        self.play_btn = self.tool("play", "Reproduzir / pausar (Espaço)", self.toggle)
+        self.play_btn.setObjectName("accent")
+        transport.addStretch()
+        for w in (self.tool("start", "Voltar ao início", lambda: self.seek(0)), self.play_btn, self.time):
+            transport.addWidget(w)
+        transport.addStretch()
 
         right = self.panel(top, QVBoxLayout, 270)
         right.addWidget(self.label("PROPRIEDADES"))
@@ -269,22 +418,32 @@ class Editor(QMainWindow):
         self.fade.toggled.connect(lambda v: self.change("fade", v))
         for w in (self.text, self.label("Rotação"), self.rot, self.fade):
             right.addWidget(w)
+        right.addWidget(self.label("Som selecionado", "section"))
+        form = QFormLayout()
+        right.addLayout(form)
+        self.sound_boxes = {}
+        for key, text, hi in [("at", "Começa em (s)", 86400), ("length", "Duração (s)", 86400), ("vol", "Volume %", 300)]:
+            box = QDoubleSpinBox()
+            box.setRange(0, hi)
+            box.valueChanged.connect(lambda v, k=key: self.change_sound(k, v))
+            self.sound_boxes[key] = box
+            form.addRow(text, box)
         right.addStretch()
 
         bottom = self.panel(main, QVBoxLayout)
         tools = QHBoxLayout()
         bottom.addLayout(tools)
         tools.addWidget(self.label("TIMELINE"))
-        self.play_btn = self.button("▶ Reproduzir", self.toggle, True)
-        tools.addWidget(self.play_btn)
-        self.time = QLabel()
-        tools.addWidget(self.time)
+        tools.addSpacing(16)
+        for group in [[("split", "Dividir (S)", self.split), ("in", "Marcar início (I)", lambda: self.mark("start")),
+                       ("out", "Marcar fim (O)", lambda: self.mark("end"))],
+                      [("copy", "Duplicar", self.duplicate), ("trash", "Remover (Del)", self.remove)]]:
+            for kind, tip, fn in group:
+                tools.addWidget(self.tool(kind, tip, fn))
+            tools.addSpacing(16)
+        for name, step in [("◀ Mover", -1), ("Mover ▶", 1)]:
+            tools.addWidget(self.button(name, lambda s=step: self.move_clip(s)))
         tools.addStretch()
-        for name, fn in [("[ Início", lambda: self.mark("start")), ("Fim ]", lambda: self.mark("end")),
-                         ("✂ Dividir", self.split), ("Duplicar", self.duplicate),
-                         ("◀ Mover", lambda: self.move_clip(-1)), ("Mover ▶", lambda: self.move_clip(1)),
-                         ("Remover", self.remove)]:
-            tools.addWidget(self.button(name, fn))
         zoom = QSlider(Qt.Horizontal)
         zoom.setRange(10, 200)
         zoom.setValue(60)
@@ -292,18 +451,101 @@ class Editor(QMainWindow):
         tools.addWidget(self.label("Zoom"))
         tools.addWidget(zoom)
         self.timeline = Timeline(self)
-        self.timeline.clicked.connect(self.select)
         zoom.valueChanged.connect(lambda v: (setattr(self.timeline, "pps", v), self.timeline.refresh()))
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(self.timeline)
-        scroll.setFixedHeight(150)
+        scroll.setFixedHeight(210)
         bottom.addWidget(scroll)
         for key, fn in [("Space", self.toggle), ("I", lambda: self.mark("start")), ("O", lambda: self.mark("end")),
                         ("S", self.split), ("Delete", self.remove), ("Ctrl+S", self.save_project),
                         ("Ctrl+O", self.open_project), ("Ctrl+Z", self.undo), ("Ctrl+Y", self.redo)]:
             QShortcut(QKeySequence(key), self).activated.connect(fn)
         self.refresh(-1)
+
+    def tool(self, kind, tip, fn):
+        b = self.button("", fn)
+        b.setIcon(tool_icon(kind))
+        b.setToolTip(tip)
+        b.setFixedSize(40, 34)
+        b.setStyleSheet("padding:0")
+        return b
+
+    def use_default_device(self):
+        for out in [self.audio] + [o for _, o in self.players.values()]:
+            out.setDevice(QMediaDevices.defaultAudioOutput())
+            out.setMuted(False)
+
+    def set_playing(self, on):
+        self.playing = on
+        self.play_btn.setIcon(tool_icon("pause" if on else "play"))
+        self.player.play() if on else self.player.pause()
+        self.sync_sounds()
+
+    def sync_sounds(self):
+        t = self.timeline.playhead
+        for a in self.sounds:
+            if a["path"] + str(a["id"]) not in self.players:
+                player, out = QMediaPlayer(self), QAudioOutput(self)
+                player.setAudioOutput(out)
+                player.setSource(QUrl.fromLocalFile(a["path"]))
+                self.players[a["path"] + str(a["id"])] = (player, out)
+        for key, (player, out) in self.players.items():
+            a = next((x for x in self.sounds if x["path"] + str(x["id"]) == key), None)
+            active = self.playing and a and a["at"] <= t < a["at"] + a["length"]
+            if not active:
+                player.pause()
+                continue
+            out.setVolume(min(a["vol"] / 100, 1))
+            ms = int((t - a["at"]) * 1000)
+            if player.playbackState() != QMediaPlayer.PlayingState or abs(player.position() - ms) > 400:
+                player.setPosition(ms)
+                player.play()
+
+    def seek(self, t):
+        t, acc = max(0.0, t), 0.0
+        self.sound = -1
+        for i, c in enumerate(self.clips):
+            d = (c["end"] - c["start"]) / c["speed"]
+            if t < acc + d:
+                self.select(i, c["start"] + (t - acc) * c["speed"])
+                break
+            acc += d
+        self.sync_sounds()
+
+    def show_sound(self):
+        if 0 <= self.sound < len(self.sounds):
+            self.loading = True
+            for k, box in self.sound_boxes.items():
+                box.setValue(self.sounds[self.sound][k])
+            self.loading = False
+        self.timeline.update()
+
+    def change_sound(self, key, value):
+        if self.loading or not 0 <= self.sound < len(self.sounds):
+            return
+        self.snapshot(("sound", self.sound, key))
+        a = self.sounds[self.sound]
+        a[key] = min(value, a["duration"]) if key == "length" else value
+        self.timeline.refresh()
+
+    def add_sounds(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "Sons", "", "Áudio (*" + " *".join(AUDIO_EXT) + ")")
+        self.load_sounds(files)
+
+    def load_sounds(self, files):
+        for path in files:
+            length = audio_length(path)
+            if not length:
+                QMessageBox.warning(self, "Erro", f"Não consegui ler: {path}")
+                continue
+            self.snapshot()
+            uid = max([a["id"] for a in self.sounds], default=0) + 1
+            self.sounds.append(dict(id=uid, path=path, duration=length, length=length,
+                                    at=self.timeline.playhead, vol=100))
+            self.sound = len(self.sounds) - 1
+        self.timeline.refresh()
+        self.show_sound()
 
     def panel(self, parent, kind, width=0):
         frame = QFrame()
@@ -334,16 +576,20 @@ class Editor(QMainWindow):
 
     def snapshot(self, key=None):
         if key is None or key != self.last:
-            self.history = (self.history + [([dict(c) for c in self.clips], self.row)])[-100:]
+            self.history = (self.history + [self.state()])[-100:]
             self.future.clear()
         self.last = key
 
     def restore(self, src, dst):
         if src:
-            dst.append(([dict(c) for c in self.clips], self.row))
-            self.clips, row = src.pop()
+            dst.append(self.state())
+            self.clips, self.sounds, row = src.pop()
+            self.sound = -1
             self.last = None
             self.refresh(row)
+
+    def state(self):
+        return [dict(c) for c in self.clips], [dict(a) for a in self.sounds], self.row
 
     def undo(self):
         self.restore(self.history, self.future)
@@ -359,6 +605,7 @@ class Editor(QMainWindow):
         self.row = row
         c = self.current()
         if not c:
+            self.playing = False
             self.player.setSource(QUrl())
         else:
             self.loading = True
@@ -371,7 +618,7 @@ class Editor(QMainWindow):
             ms = int((c["start"] if at is None else at) * 1000)
             url = QUrl.fromLocalFile(c["path"])
             if self.player.source() != url:
-                self.pending = (ms, self.player.playbackState() == QMediaPlayer.PlayingState)
+                self.pending = (ms, self.playing)
                 self.player.setSource(url)
             else:
                 self.player.setPosition(ms)
@@ -421,24 +668,24 @@ class Editor(QMainWindow):
         if not c or self.pending:
             return
         self.update_time(ms / 1000)
-        if self.player.playbackState() == QMediaPlayer.PlayingState and ms / 1000 >= c["end"]:
+        self.sync_sounds()
+        if self.playing and ms / 1000 >= c["end"]:
             self.next_clip()
 
     def next_clip(self):
+        if not self.playing:
+            return
         if self.row + 1 < len(self.clips):
             self.select(self.row + 1)
             if not self.pending:
                 self.player.play()
-            else:
-                self.pending = (self.pending[0], True)
         else:
-            self.player.pause()
-            self.play_btn.setText("▶ Reproduzir")
+            self.set_playing(False)
 
     def toggle(self):
-        playing = self.player.playbackState() == QMediaPlayer.PlayingState
-        self.player.pause() if playing else self.player.play()
-        self.play_btn.setText("▶ Reproduzir" if playing else "⏸ Pausar")
+        if not self.playing and self.timeline.playhead >= self.total_time() - 0.1:
+            self.seek(0)
+        self.set_playing(not self.playing and bool(self.clips))
 
     def mark(self, key):
         if self.current():
@@ -466,7 +713,13 @@ class Editor(QMainWindow):
             self.refresh(self.row + 1)
 
     def remove(self):
-        if self.current():
+        if 0 <= self.sound < len(self.sounds):
+            self.snapshot()
+            del self.sounds[self.sound]
+            self.sound = -1
+            self.timeline.refresh()
+            self.sync_sounds()
+        elif self.current():
             self.snapshot()
             del self.clips[self.row]
             self.refresh(self.row)
@@ -502,24 +755,16 @@ class Editor(QMainWindow):
 
     def dropEvent(self, event):
         exts = (".mp4", ".mov", ".mkv", ".avi", ".webm")
+        self.load_sounds([u.toLocalFile() for u in event.mimeData().urls()
+                          if u.toLocalFile().lower().endswith(AUDIO_EXT)])
         self.load([u.toLocalFile() for u in event.mimeData().urls()
                    if u.toLocalFile().lower().endswith(exts)])
-
-    def pick_music(self):
-        self.music, _ = QFileDialog.getOpenFileName(self, "Música", "", "Áudio (*.mp3 *.wav *.m4a *.aac *.ogg)")
-        self.music_btn.setText(os.path.basename(self.music) or "♪ Música de fundo")
-        self.timeline.refresh()
-
-    def clear_music(self):
-        self.music = ""
-        self.music_btn.setText("♪ Música de fundo")
-        self.timeline.refresh()
 
     def save_project(self):
         path, _ = QFileDialog.getSaveFileName(self, "Salvar", "", "Projeto (*.json)")
         if path:
             with open(path, "w", encoding="utf-8") as f:
-                json.dump({"clips": self.clips, "music": self.music}, f)
+                json.dump({"clips": self.clips, "sounds": self.sounds}, f)
 
     def open_project(self):
         path, _ = QFileDialog.getOpenFileName(self, "Abrir", "", "Projeto (*.json)")
@@ -528,8 +773,8 @@ class Editor(QMainWindow):
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
-            self.clips, self.music = data["clips"], data["music"]
-            self.music_btn.setText(os.path.basename(self.music) or "Música de fundo")
+            self.clips, self.sounds = data["clips"], data.get("sounds", [])
+            self.sound = -1
             for c in self.clips:
                 self.remember(c['path'])
             self.history.clear()
@@ -545,12 +790,12 @@ class Editor(QMainWindow):
         out, _ = QFileDialog.getSaveFileName(self, "Exportar", "video.mp4", "MP4 (*.mp4)")
         if not out:
             return
-        sources = [c["path"] for c in self.clips] + [self.music]
+        sources = [x["path"] for x in self.clips + self.sounds]
         if os.path.abspath(out) in [os.path.abspath(p) for p in sources if p]:
             QMessageBox.warning(self, "Erro", "Escolha um nome diferente dos arquivos originais.")
             return
         self.job = Export([dict(c) for c in self.clips], SIZES[self.size.currentText()],
-                          self.music, self.music_vol.value(), out)
+                          [dict(a) for a in self.sounds], out)
         self.job.progress.connect(self.progress.setValue)
         self.job.done.connect(self.finished)
         self.export_btn.setEnabled(False)
@@ -574,14 +819,29 @@ class Editor(QMainWindow):
         event.accept()
 
 if __name__ == "__main__":
+    if "--assets" in sys.argv:
+        make_assets()
+        sys.exit()
+    if sys.platform == "win32":  # ícone correto na barra de tarefas
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Penguin.Editor")
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(QSS)
-    win = Editor()
-    win.showMaximized()
+    app.setWindowIcon(QIcon(icon_pixmap()))
+    loading = Loading()
+    loading.show()
+    app.processEvents()
     try:
         import pyi_splash  # só existe dentro do .exe
         pyi_splash.close()
     except ImportError:
         pass
+    win = Editor()
+
+    def start():
+        loading.timer.stop()
+        win.showMaximized()
+        loading.close()
+
+    QTimer.singleShot(2400, start)
     sys.exit(app.exec())
