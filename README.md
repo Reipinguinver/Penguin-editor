@@ -1,5 +1,3 @@
 # Penguin Editor
 
-Envie tudo ao GitHub (incluindo a pasta .github). Em Actions > Build EXE, baixe o artefato PenguinEditor.
-
-Local: pip install -r requirements.txt && python penguin_editor.py
+Um editor em processo de desenvolvimento, Considere ver meu projeto de um programa de animação(Está consideravelmente mais avançado)
