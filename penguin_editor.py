@@ -1,9 +1,9 @@
-import base64, ctypes, io, json, math, os, re, subprocess, sys, tempfile
+import base64, ctypes, shutil, urllib.request, io, json, math, os, re, subprocess, sys, tempfile
 import imageio_ffmpeg
-from PySide6.QtCore import QElapsedTimer, QRectF, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QFont, QIcon, QImage, QKeySequence, QPixmap, QPainter, QPainterPath, QPalette, QPen, QShortcut
+from PySide6.QtCore import QElapsedTimer, QEvent, QPointF, QRectF, QSizeF, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QImage, QKeySequence, QPixmap, QPainter, QPainterPath, QPalette, QPen, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
-from PySide6.QtMultimediaWidgets import QVideoWidget
+from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 from PySide6.QtWidgets import *
 
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
@@ -111,6 +111,57 @@ def icon_pixmap(size=256, data=ICON_B64):
     mode = Qt.FastTransformation if size >= pix.width() else Qt.SmoothTransformation
     return pix.scaled(size, size, Qt.KeepAspectRatio, mode)
 
+FONT_URL = "https://raw.githubusercontent.com/google/fonts/main/"
+FONT_FILES = ["ofl/anton/Anton-Regular.ttf", "ofl/bebasneue/BebasNeue-Regular.ttf",
+              "ofl/poppins/Poppins-Bold.ttf", "ofl/lobster/Lobster-Regular.ttf",
+              "ofl/pacifico/Pacifico-Regular.ttf", "ofl/bangers/Bangers-Regular.ttf",
+              "ofl/pressstart2p/PressStart2P-Regular.ttf", "apache/permanentmarker/PermanentMarker-Regular.ttf"]
+USER_FONTS = os.path.join(os.path.expanduser("~"), "PenguinEditor", "fonts")
+
+def load_fonts():
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    names = []
+    for folder in (os.path.join(base, "fonts"), USER_FONTS):
+        for f in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+            fid = QFontDatabase.addApplicationFont(os.path.join(folder, f))
+            names += QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
+    return list(dict.fromkeys(names + ["Arial", "Impact", "Verdana", "Georgia"]))
+
+def title_png(t, w, h, path=None):
+    img = QImage(w, h, QImage.Format_ARGB32)
+    img.fill(Qt.transparent)
+    font = QFont(t["font"])
+    font.setPixelSize(max(8, int(min(w, h) * t["size"] / 100)))
+    shape = QPainterPath()
+    lines = t["text"].split("\n")
+    step = font.pixelSize() * 1.25
+    for i, line in enumerate(lines):
+        part = QPainterPath()
+        part.addText(0, i * step, font, line)
+        part.translate(-part.boundingRect().center().x(), 0)
+        shape.addPath(part)
+    center = QPointF(w * t["x"] / 100, h * t["y"] / 100)
+    shape.translate(center - shape.boundingRect().center())
+    p = QPainter(img)
+    p.setRenderHint(QPainter.Antialiasing)
+    if t["box"]:
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 170))
+        pad = font.pixelSize() * 0.3
+        p.drawRoundedRect(shape.boundingRect().adjusted(-pad, -pad, pad, pad), pad, pad)
+    if t["outline"]:
+        p.strokePath(shape, QPen(QColor("black"), t["outline"] * font.pixelSize() / 40, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    p.fillPath(shape, QColor(t["color"]))
+    p.end()
+    if path:
+        img.save(path)
+    return img
+
+PRESETS = {"Título": dict(size=13, color="#ffffff", outline=4, box=False, y=50),
+           "Legenda": dict(size=6, color="#ffffff", outline=3, box=False, y=88),
+           "Destaque": dict(size=10, color="#ffd21f", outline=6, box=False, y=75),
+           "Caixa": dict(size=7, color="#ffffff", outline=0, box=True, y=85)}
+
 def make_assets():
     """Usado pelo GitHub Actions: cria o icon.ico e o splash.png."""
     from PIL import Image, ImageDraw, ImageFont
@@ -128,6 +179,9 @@ def make_assets():
         font = ImageFont.load_default(60)
     ImageDraw.Draw(splash).text((240, 140), "Editor", font=font, fill="#e4e7ec", anchor="lm")
     splash.save("splash.png")
+    os.makedirs("fonts", exist_ok=True)
+    for f in FONT_FILES:
+        urllib.request.urlretrieve(FONT_URL + f, os.path.join("fonts", os.path.basename(f)))
 
 class Loading(QWidget):
     def __init__(self):
@@ -158,10 +212,10 @@ class Export(QThread):
     progress = Signal(int)
     done = Signal(str)
 
-    def __init__(self, clips, size, sounds, out):
+    def __init__(self, clips, size, sounds, out, texts=()):
         super().__init__()
         self.clips, self.size, self.sounds = clips, size, sounds
-        self.out, self.proc, self.stop = out, None, False
+        self.out, self.proc, self.stop, self.texts = out, None, False, list(texts)
 
     def run_ff(self, args):
         if self.stop:
@@ -230,7 +284,26 @@ class Export(QThread):
                              "-c:v", "copy", "-c:a", "aac"]
                 else:
                     args += ["-c", "copy"]
-                self.run_ff(args + [self.out])
+                if not self.texts:
+                    self.run_ff(args + [self.out])
+                else:
+                    base = os.path.join(tmp, "base.mp4")
+                    self.run_ff(args + [base])
+                    args, graph, last = ["-i", base], [], "[0:v]"
+                    total = sum((c["end"] - c["start"]) / c["speed"] for c in self.clips)
+                    for k, t in enumerate(self.texts, 1):
+                        a, b = t["at"], t["at"] + t["length"]
+                        png = os.path.join(tmp, f"title{k}.png")
+                        title_png(t, w, h, png)
+                        args += ["-loop", "1", "-framerate", "30", "-t", str(min(b, total) + 0.1), "-i", png]
+                        f = min(0.4, t["length"] / 2)
+                        fade = f",fade=t=in:st={a}:d={f}:alpha=1,fade=t=out:st={b-f}:d={f}:alpha=1" if t["fade"] else ""
+                        graph.append(f"[{k}:v]format=rgba{fade}[t{k}]")
+                        graph.append(f"{last}[t{k}]overlay=eof_action=pass:enable='between(t,{a},{b})'[v{k}]")
+                        last = f"[v{k}]"
+                    self.run_ff(args + ["-filter_complex", ";".join(graph), "-map", last, "-map", "0:a",
+                                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                                        "-pix_fmt", "yuv420p", "-c:a", "copy", "-t", str(total), self.out])
             self.progress.emit(100)
             self.done.emit("")
         except Exception as e:
@@ -249,6 +322,18 @@ QPushButton#accent {background:#ff7a2f;color:white;font-weight:bold}
 QListWidget,QLineEdit,QSpinBox,QDoubleSpinBox,QComboBox {background:#1c1e22;border:1px solid #32363d;border-radius:6px;padding:5px}
 QListWidget::item:selected {background:#ff7a2f;border-radius:4px}
 QScrollArea {border:0;background:#1c1e22}
+QTabWidget::pane {border:0;border-top:1px solid #3a3f48}
+QTabWidget QWidget {background:transparent}
+QTabBar::tab {background:#24262b;color:#8f96a1;padding:8px 18px;border-bottom:2px solid transparent}
+QTabBar::tab:selected {color:#ffffff;border-bottom:2px solid #ff7a2f}
+QTabWidget QPushButton {background:#2d3138}
+QPlainTextEdit,QTabWidget QComboBox,QTabWidget QDoubleSpinBox,QTabWidget QSpinBox,QTabWidget QPlainTextEdit {background:#1c1e22;border:1px solid #32363d;border-radius:6px}
+QScrollBar:vertical {background:#1c1e22;width:10px}
+QScrollBar:horizontal {background:#1c1e22;height:10px}
+QScrollBar::handle {background:#3a3f48;border-radius:5px;min-height:30px;min-width:30px}
+QCheckBox::indicator {width:14px;height:14px;border:1px solid #8f96a1;border-radius:4px}
+QCheckBox::indicator:checked {background:#ff7a2f;border-color:#ff7a2f}
+QScrollBar::add-line,QScrollBar::sub-line {width:0;height:0}
 QProgressBar {background:#1c1e22;border:0;border-radius:6px;text-align:center}
 QProgressBar::chunk {background:#ff7a2f;border-radius:6px}
 """
@@ -266,13 +351,15 @@ class Timeline(QWidget):
             yield QRectF(x, 30, w, 46)
             x += w
 
-    def sound_rect(self, i):
-        a = self.ed.sounds[i]
-        return QRectF(90 + a["at"] * self.pps, 84 + i * 36, a["length"] * self.pps, 30)
+    def rows(self):
+        return [("text", i, a) for i, a in enumerate(self.ed.texts)] + [("sound", i, a) for i, a in enumerate(self.ed.sounds)]
+
+    def row_rect(self, n, a):
+        return QRectF(90 + a["at"] * self.pps, 84 + n * 36, a["length"] * self.pps, 30)
 
     def refresh(self):
-        end = max([self.ed.total_time()] + [a["at"] + a["length"] for a in self.ed.sounds])
-        self.setMinimumSize(int(190 + end * self.pps), 124 + 36 * len(self.ed.sounds))
+        end = max([self.ed.total_time()] + [a["at"] + a["length"] for _, _, a in self.rows()])
+        self.setMinimumSize(int(190 + end * self.pps), 124 + 36 * len(self.rows()))
         self.update()
 
     def block(self, p, r, color, chosen, name, right=""):
@@ -299,53 +386,57 @@ class Timeline(QWidget):
         for i, (c, r) in enumerate(zip(self.ed.clips, self.clip_rects())):
             chosen = self.ed.sound < 0 and i == self.ed.row
             self.block(p, r, "#ff7a2f" if chosen else "#9a5430", chosen, os.path.basename(c["path"]))
-        for i, a in enumerate(self.ed.sounds):
+        for n, (kind, i, a) in enumerate(self.rows()):
             p.setPen(QColor("#8f96a1"))
-            p.drawText(12, 104 + i * 36, f"Som {i + 1}")
+            p.drawText(12, 104 + n * 36, f"{'Texto' if kind == 'text' else 'Som'} {i + 1}")
             end = a["at"] + a["length"]
-            self.block(p, self.sound_rect(i), "#2a9d8f", i == self.ed.sound,
-                       os.path.basename(a["path"]), f"fim {int(end // 60)}:{end % 60:04.1f}")
+            name = a["text"].replace("\n", " ") if kind == "text" else os.path.basename(a["path"])
+            self.block(p, self.row_rect(n, a), "#7c5cbf" if kind == "text" else "#2a9d8f",
+                       i == (self.ed.tsel if kind == "text" else self.ed.sound), name,
+                       f"fim {int(end // 60)}:{end % 60:04.1f}")
         p.setPen(QPen(QColor("#ff5d3a"), 2))
         x = int(90 + self.playhead * self.pps)
         p.drawLine(x, 0, x, self.height())
 
     def mousePressEvent(self, e):
         pos = e.position()
-        for i, a in enumerate(self.ed.sounds):
-            r = self.sound_rect(i)
+        for n, (kind, i, a) in enumerate(self.rows()):
+            r = self.row_rect(n, a)
             if r.contains(pos):
                 self.ed.snapshot()
-                self.ed.sound = i
                 mode = "trim" if r.right() - pos.x() < 10 else "left" if pos.x() - r.left() < 10 else "move"
+                self.drag = (mode, a, (pos.x() - r.left()) / self.pps)
+                self.ed.choose(kind, i)
                 self.ed.seek((pos.x() - 90) / self.pps)
-                self.drag = (mode, i, (pos.x() - r.left()) / self.pps)
-                self.ed.show_sound()
                 return
-        self.drag = ("seek", 0, 0)
-        if pos.y() >= 28:  # clicar na régua mantém o som selecionado
-            self.ed.sound = -1
+        self.drag = ("seek", None, 0)
+        if pos.y() >= 28:
+            self.ed.choose()
         self.ed.seek((pos.x() - 90) / self.pps)
 
     def mouseMoveEvent(self, e):
-        x = e.position().x()
         if not self.drag:
-            edge = any(self.sound_rect(i).contains(e.position()) and min(self.sound_rect(i).right() - x, x - self.sound_rect(i).left()) < 10
-                       for i in range(len(self.ed.sounds)))
+            x, edge = e.position().x(), False
+            for n, (_, _, a) in enumerate(self.rows()):
+                r = self.row_rect(n, a)
+                edge = edge or r.contains(e.position()) and min(r.right() - x, x - r.left()) < 10
             self.setCursor(Qt.SizeHorCursor if edge else Qt.ArrowCursor)
             return
-        mode, i, grab = self.drag
-        t = (x - 90) / self.pps
+        mode, a, grab = self.drag
+        t = (e.position().x() - 90) / self.pps
         if mode == "seek":
             self.ed.seek(t)
             return
-        a = self.ed.sounds[i]
+        limit = a["duration"] - a.get("start", 0) if "path" in a else 3600
         if mode == "move":
             a["at"] = max(0.0, t - grab)
+        elif mode == "trim":
+            a["length"] = max(0.2, min(limit, t - a["at"]))
         else:
-            a["length"] = max(0.2, min(a["duration"] - a.get("start", 0), t - a["at"]))
-        if mode == "left":
             self.ed.trim_left(a, t)
         self.ed.show_sound()
+        self.ed.show_text()
+        self.ed.render_texts()
 
     def mouseReleaseEvent(self, _):
         self.drag = None
@@ -359,6 +450,7 @@ class Editor(QMainWindow):
         self.setAcceptDrops(True)
         self.clips, self.row, self.job = [], -1, None
         self.sounds, self.sound, self.players, self.playing = [], -1, {}, False
+        self.texts, self.tsel, self.fonts = [], -1, load_fonts()
         self.loading, self.pending, self.history, self.future, self.last = False, None, [], [], None
         root = QWidget()
         self.setCentralWidget(root)
@@ -394,10 +486,20 @@ class Editor(QMainWindow):
         left.addWidget(self.library)
         left.addWidget(self.label("Duplo clique adiciona à timeline"))
         left.addWidget(self.button("♪ Adicionar sons", self.add_sounds, True))
+        left.addWidget(self.button("T Adicionar texto", self.add_text, True))
         mid = QVBoxLayout()
         top.addLayout(mid, 1)
-        video = QVideoWidget()
-        mid.addWidget(video, 1)
+        self.scene = QGraphicsScene(self)
+        self.scene.setBackgroundBrush(QColor("black"))
+        video = QGraphicsVideoItem()
+        video.setAspectRatioMode(Qt.KeepAspectRatio)
+        self.scene.addItem(video)
+        self.overlay = self.scene.addPixmap(QPixmap())
+        self.view = QGraphicsView(self.scene)
+        self.view.setStyleSheet("border:0;background:#17181b")
+        self.view.viewport().installEventFilter(self)
+        self.video = video
+        mid.addWidget(self.view, 1)
         self.player, self.audio = QMediaPlayer(), QAudioOutput()
         self.player.setAudioOutput(self.audio)
         self.devices = QMediaDevices(self)
@@ -416,8 +518,14 @@ class Editor(QMainWindow):
             transport.addWidget(w)
         transport.addStretch()
 
-        right = self.panel(top, QVBoxLayout, 270)
-        right.addWidget(self.label("PROPRIEDADES"))
+        side = self.panel(top, QVBoxLayout, 290)
+        self.tabs = QTabWidget()
+        side.addWidget(self.tabs)
+        def page(name):
+            w = QWidget()
+            self.tabs.addTab(w, name)
+            return QVBoxLayout(w)
+        right = page("Clipe")
         self.fields = {}
         for title, rows in [("Tempo", [("start", "Início (s)", 0, 86400), ("end", "Fim (s)", 0, 86400),
                                        ("speed", "Velocidade", 0.5, 4)]),
@@ -434,17 +542,46 @@ class Editor(QMainWindow):
                 self.fields[key] = box
                 form.addRow(text, box)
         right.addWidget(self.label("Texto e efeitos", "section"))
-        self.text = QLineEdit()
-        self.text.setPlaceholderText("Legenda do clipe")
-        self.text.textChanged.connect(lambda v: self.change("text", v))
         self.rot = QComboBox()
         self.rot.addItems(["0", "90", "180", "270"])
         self.rot.currentTextChanged.connect(lambda v: self.change("rot", int(v)))
         self.fade = QCheckBox("Fade de entrada e saída")
         self.fade.toggled.connect(lambda v: self.change("fade", v))
-        for w in (self.text, self.label("Rotação"), self.rot, self.fade):
+        for w in (self.label("Rotação"), self.rot, self.fade):
             right.addWidget(w)
-        right.addWidget(self.label("Som selecionado", "section"))
+        right.addStretch()
+        right = page("Texto")
+        styles = QGridLayout()
+        right.addLayout(styles)
+        for n, name in enumerate(PRESETS):
+            styles.addWidget(self.button(name, lambda k=name: self.preset(k)), n // 2, n % 2)
+        self.words = QPlainTextEdit()
+        self.words.setFixedHeight(70)
+        self.words.textChanged.connect(lambda: self.change_text("text", self.words.toPlainText()))
+        right.addWidget(self.words)
+        self.font_box = QComboBox()
+        self.fill_fonts()
+        self.font_box.currentTextChanged.connect(lambda v: self.change_text("font", v))
+        right.addWidget(self.font_box)
+        right.addWidget(self.button("＋ Adicionar fonte (.ttf / .otf)", self.add_font))
+        right.addWidget(self.button("Cor do texto", self.pick_color))
+        form = QFormLayout()
+        right.addLayout(form)
+        self.text_boxes = {}
+        for key, label, hi in [("size", "Tamanho", 40), ("outline", "Contorno", 12), ("x", "Posição X %", 100),
+                               ("y", "Posição Y %", 100), ("at", "Começa em (s)", 86400), ("length", "Duração (s)", 86400)]:
+            box = QDoubleSpinBox()
+            box.setRange(0, hi)
+            box.valueChanged.connect(lambda v, k=key: self.change_text(k, v))
+            self.text_boxes[key] = box
+            form.addRow(label, box)
+        self.checks = {}
+        for key, label in [("box", "Fundo atrás do texto"), ("fade", "Aparecer e sumir suave")]:
+            self.checks[key] = QCheckBox(label)
+            self.checks[key].toggled.connect(lambda v, k=key: self.change_text(k, v))
+            right.addWidget(self.checks[key])
+        right.addStretch()
+        right = page("Som")
         form = QFormLayout()
         right.addLayout(form)
         self.sound_boxes = {}
@@ -487,7 +624,114 @@ class Editor(QMainWindow):
                         ("S", self.split), ("Delete", self.remove), ("Ctrl+S", self.save_project),
                         ("Ctrl+O", self.open_project), ("Ctrl+Z", self.undo), ("Ctrl+Y", self.redo)]:
             QShortcut(QKeySequence(key), self).activated.connect(fn)
+        self.size.currentTextChanged.connect(lambda _: self.render_texts())
         self.refresh(-1)
+        self.render_texts()
+
+    def selected_text(self):
+        return self.texts[self.tsel] if 0 <= self.tsel < len(self.texts) else None
+
+    def choose(self, kind="", i=-1):
+        self.tsel = i if kind == "text" else -1
+        self.sound = i if kind == "sound" else -1
+        if kind:
+            self.tabs.setCurrentIndex(1 if kind == "text" else 2)
+        self.show_sound()
+        self.show_text()
+
+    def add_text(self):
+        self.snapshot()
+        uid = max([t["id"] for t in self.texts], default=0) + 1
+        self.texts.append(dict(PRESETS["Título"], id=uid, text="Seu texto", font=self.fonts[0], x=50,
+                               at=self.timeline.playhead, length=3.0, fade=True))
+        self.choose("text", len(self.texts) - 1)
+        self.timeline.refresh()
+        self.render_texts()
+
+    def show_text(self):
+        t = self.selected_text()
+        if t:
+            self.loading = True
+            if self.words.toPlainText() != t["text"]:
+                self.words.setPlainText(t["text"])
+            self.font_box.setCurrentText(t["font"])
+            for k, box in self.text_boxes.items():
+                box.setValue(t[k])
+            for k, box in self.checks.items():
+                box.setChecked(t[k])
+            self.loading = False
+
+    def change_text(self, key, value):
+        t = self.selected_text()
+        if t and not self.loading:
+            self.snapshot(("text", t["id"], key))
+            t[key] = max(0.2, value) if key == "length" else value
+            self.timeline.refresh()
+            self.render_texts()
+
+    def preset(self, name):
+        if not self.selected_text():
+            self.add_text()
+        self.snapshot()
+        self.selected_text().update(PRESETS[name])
+        self.show_text()
+        self.render_texts()
+
+    def pick_color(self):
+        t = self.selected_text()
+        if t:
+            color = QColorDialog.getColor(QColor(t["color"]), self)
+            if color.isValid():
+                self.change_text("color", color.name())
+
+    def fill_fonts(self):
+        self.font_box.clear()
+        for name in self.fonts:
+            self.font_box.addItem(name)
+            self.font_box.setItemData(self.font_box.count() - 1, QFont(name, 12), Qt.FontRole)
+
+    def add_font(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "Fontes", "", "Fontes (*.ttf *.otf)")
+        if files:
+            os.makedirs(USER_FONTS, exist_ok=True)
+            for f in files:
+                dest = os.path.join(USER_FONTS, os.path.basename(f))
+                if not os.path.exists(dest):
+                    shutil.copy(f, dest)
+            self.loading = True
+            self.fonts = load_fonts()
+            self.fill_fonts()
+            self.loading = False
+            self.show_text()
+
+    def render_texts(self):
+        w, h = SIZES[self.size.currentText()]
+        self.scene.setSceneRect(0, 0, w, h)
+        self.video.setSize(QSizeF(w, h))
+        img = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
+        img.fill(Qt.transparent)
+        p = QPainter(img)
+        now = self.timeline.playhead
+        for t in self.texts:
+            if t["at"] <= now <= t["at"] + t["length"]:
+                p.drawImage(0, 0, title_png(t, w, h))
+        p.end()
+        self.overlay.setPixmap(QPixmap.fromImage(img))
+        self.view.fitInView(self.scene.sceneRect(), Qt.KeepAspectRatio)
+
+    def eventFilter(self, obj, event):
+        kind = event.type()
+        if kind == QEvent.Resize:
+            self.view.fitInView(self.scene.sceneRect(), Qt.KeepAspectRatio)
+        t = self.selected_text()
+        if t and kind in (QEvent.MouseButtonPress, QEvent.MouseMove) and event.buttons() & Qt.LeftButton:
+            pos = self.view.mapToScene(event.position().toPoint())
+            self.snapshot(("drag", t["id"]))
+            t["x"] = max(0, min(100, pos.x() / self.scene.width() * 100))
+            t["y"] = max(0, min(100, pos.y() / self.scene.height() * 100))
+            self.show_text()
+            self.render_texts()
+        return False
 
     def tool(self, kind, tip, fn):
         b = self.button("", fn)
@@ -539,6 +783,7 @@ class Editor(QMainWindow):
         self.timeline.playhead = t
         self.timeline.update()
         self.sync_sounds()
+        self.render_texts()
 
     def show_sound(self):
         if 0 <= self.sound < len(self.sounds):
@@ -610,13 +855,14 @@ class Editor(QMainWindow):
     def restore(self, src, dst):
         if src:
             dst.append(self.state())
-            self.clips, self.sounds, row = src.pop()
-            self.sound = -1
+            self.clips, self.sounds, self.texts, row = src.pop()
+            self.sound = self.tsel = -1
             self.last = None
             self.refresh(row)
+            self.render_texts()
 
     def state(self):
-        return [dict(c) for c in self.clips], [dict(a) for a in self.sounds], self.row
+        return [dict(c) for c in self.clips], [dict(a) for a in self.sounds], [dict(t) for t in self.texts], self.row
 
     def undo(self):
         self.restore(self.history, self.future)
@@ -639,7 +885,6 @@ class Editor(QMainWindow):
             for k, box in self.fields.items():
                 box.setValue(c[k])
             self.rot.setCurrentText(str(c["rot"]))
-            self.text.setText(c["text"])
             self.fade.setChecked(c["fade"])
             self.loading = False
             ms = int((c["start"] if at is None else at) * 1000)
@@ -696,6 +941,8 @@ class Editor(QMainWindow):
             return
         self.update_time(ms / 1000)
         self.sync_sounds()
+        if self.texts:
+            self.render_texts()
         if self.playing and ms / 1000 >= c["end"]:
             self.next_clip()
 
@@ -715,7 +962,7 @@ class Editor(QMainWindow):
         self.set_playing(not self.playing and bool(self.clips))
 
     def mark(self, key):
-        a, t = self.selected_sound(), self.timeline.playhead
+        a, t = self.selected_text() or self.selected_sound(), self.timeline.playhead
         if a:
             if a["at"] < t < a["at"] + a["length"]:
                 self.snapshot()
@@ -725,6 +972,7 @@ class Editor(QMainWindow):
                     a["length"] = t - a["at"]
                 self.timeline.refresh()
                 self.show_sound()
+                self.show_text()
         elif self.current():
             self.fields[key].setValue(self.player.position() / 1000)
 
@@ -739,7 +987,17 @@ class Editor(QMainWindow):
         a["length"] -= delta
 
     def split(self):
-        a, t = self.selected_sound(), self.timeline.playhead
+        x, t = self.selected_text(), self.timeline.playhead
+        if x:
+            if x["at"] + 0.1 < t < x["at"] + x["length"] - 0.1:
+                self.snapshot()
+                uid = max(i["id"] for i in self.texts) + 1
+                self.texts.append(dict(x, id=uid, at=t, length=x["at"] + x["length"] - t))
+                x["length"] = t - x["at"]
+                self.timeline.refresh()
+                self.show_text()
+            return
+        a = self.selected_sound()
         if a:
             if a["at"] + 0.1 < t < a["at"] + a["length"] - 0.1:
                 self.snapshot()
@@ -774,7 +1032,13 @@ class Editor(QMainWindow):
             self.refresh(self.row + 1)
 
     def remove(self):
-        if 0 <= self.sound < len(self.sounds):
+        if self.selected_text():
+            self.snapshot()
+            del self.texts[self.tsel]
+            self.tsel = -1
+            self.timeline.refresh()
+            self.render_texts()
+        elif 0 <= self.sound < len(self.sounds):
             self.snapshot()
             del self.sounds[self.sound]
             self.sound = -1
@@ -825,7 +1089,7 @@ class Editor(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "Salvar", "", "Projeto (*.json)")
         if path:
             with open(path, "w", encoding="utf-8") as f:
-                json.dump({"clips": self.clips, "sounds": self.sounds}, f)
+                json.dump({"clips": self.clips, "sounds": self.sounds, "texts": self.texts}, f)
 
     def open_project(self):
         path, _ = QFileDialog.getOpenFileName(self, "Abrir", "", "Projeto (*.json)")
@@ -835,7 +1099,8 @@ class Editor(QMainWindow):
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
             self.clips, self.sounds = data["clips"], data.get("sounds", [])
-            self.sound = -1
+            self.texts = data.get("texts", [])
+            self.sound = self.tsel = -1
             for c in self.clips:
                 self.remember(c['path'])
             self.history.clear()
@@ -856,7 +1121,7 @@ class Editor(QMainWindow):
             QMessageBox.warning(self, "Erro", "Escolha um nome diferente dos arquivos originais.")
             return
         self.job = Export([dict(c) for c in self.clips], SIZES[self.size.currentText()],
-                          [dict(a) for a in self.sounds], out)
+                          [dict(a) for a in self.sounds], out, [dict(t) for t in self.texts])
         self.job.progress.connect(self.progress.setValue)
         self.job.done.connect(self.finished)
         self.export_btn.setEnabled(False)
