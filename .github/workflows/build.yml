@@ -8,9 +8,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -r requirements.txt pyinstaller pillow
+      - run: pip install PySide6==6.12.1 imageio-ffmpeg==0.6.0 pyinstaller pillow
       - run: python penguin_editor.py --assets
-      - run: pyinstaller --onefile --windowed --icon icon.ico --splash splash.png --name PenguinEditor --collect-all imageio_ffmpeg penguin_editor.py
+      - run: pyinstaller --onefile --windowed --icon icon.ico --splash splash.png --add-data "fonts;fonts" --name PenguinEditor --collect-all imageio_ffmpeg penguin_editor.py
       - uses: actions/upload-artifact@v4
         with:
           name: PenguinEditor
