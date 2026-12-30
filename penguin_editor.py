@@ -1,6 +1,6 @@
 import base64, ctypes, shutil, urllib.request, io, json, math, os, re, subprocess, sys, tempfile
 import imageio_ffmpeg
-from PySide6.QtCore import QElapsedTimer, QEvent, QPointF, QRectF, QSizeF, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QElapsedTimer, QEvent, QSettings, QPointF, QRectF, QSizeF, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QImage, QKeySequence, QPixmap, QPainter, QPainterPath, QPalette, QPen, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
@@ -208,6 +208,23 @@ class Loading(QWidget):
         p.fillRect(90, 265, 300, 8, QColor("#32363d"))
         p.fillRect(90, 265, int(300 * min(1.0, t / 2.2)), 8, QColor("#ff7a2f"))
 
+def migrate(data):
+    """Atualiza projetos antigos para o formato atual. Devolve (projeto, arquivos ausentes)."""
+    clips = [dict(dict(speed=1.0, vol=100, bright=0, contrast=100, sat=100, rot=0, text="", fade=False), **c)
+             for c in data["clips"]]
+    sounds, texts = data.get("sounds", []), data.get("texts", [])
+    music = data.get("music")
+    if music and not sounds:  # versão 1: uma música que se repetia até o fim do vídeo
+        total = sum((c["end"] - c["start"]) / c["speed"] for c in clips)
+        length, at = audio_length(music) if os.path.exists(music) else 0, 0.0
+        while length and at < total - 0.05:
+            sounds.append(dict(id=len(sounds) + 1, path=music, duration=length, start=0.0, at=at,
+                               length=min(length, total - at), vol=30))
+            at += length
+    paths = [x["path"] for x in clips + sounds] + ([music] if music else [])
+    missing = sorted({p for p in paths if not os.path.exists(p)})
+    return dict(clips=clips, sounds=sounds, texts=texts), missing
+
 class Export(QThread):
     progress = Signal(int)
     done = Signal(str)
@@ -312,13 +329,15 @@ class Export(QThread):
 QSS = """
 * {font-family:'Segoe UI';font-size:13px;color:#e4e7ec}
 QMainWindow,QDialog,QMessageBox {background:#17181b}
-#panel {background:#24262b}
+#panel {background:#22242a;border:1px solid #343841;border-radius:8px}
+QSplitter::handle {background:#17181b}
+QSplitter::handle:hover {background:#ff7a2f}
 QLabel#title {color:#8f96a1;font-weight:bold;padding:4px 0}
 QLabel#section {font-weight:bold;border-top:1px solid #3a3f48;padding-top:8px}
-QPushButton {background:#2d3138;border:0;border-radius:7px;padding:8px 12px}
-QPushButton:hover {background:#3a3f48}
+QPushButton {background:#2d3138;border:1px solid #3a3f48;border-radius:5px;padding:7px 12px}
+QPushButton:hover {border-color:#ff7a2f}
 QPushButton:disabled {color:#8f96a1}
-QPushButton#accent {background:#ff7a2f;color:white;font-weight:bold}
+QPushButton#accent {background:#ff7a2f;border-color:#ff7a2f;color:white;font-weight:bold}
 QListWidget,QLineEdit,QSpinBox,QDoubleSpinBox,QComboBox {background:#1c1e22;border:1px solid #32363d;border-radius:6px;padding:5px}
 QListWidget::item:selected {background:#ff7a2f;border-radius:4px}
 QScrollArea {border:0;background:#1c1e22}
@@ -476,9 +495,13 @@ class Editor(QMainWindow):
         for w in (self.size, self.progress, self.button("Cancelar", self.cancel), self.export_btn):
             head.addWidget(w)
 
-        top = QHBoxLayout()
-        main.addLayout(top, 1)
-        left = self.panel(top, QVBoxLayout, 230)
+        main.setContentsMargins(6, 6, 6, 6)
+        self.vsplit = QSplitter(Qt.Vertical)
+        main.addWidget(self.vsplit, 1)
+        top = QSplitter(Qt.Horizontal)
+        self.vsplit.addWidget(top)
+        self.hsplit = top
+        left = self.panel(top, QVBoxLayout, 210)
         left.addWidget(self.label("BIBLIOTECA"))
         left.addWidget(self.button("＋ Importar vídeos", self.add, True))
         self.library = QListWidget()
@@ -487,8 +510,7 @@ class Editor(QMainWindow):
         left.addWidget(self.label("Duplo clique adiciona à timeline"))
         left.addWidget(self.button("♪ Adicionar sons", self.add_sounds, True))
         left.addWidget(self.button("T Adicionar texto", self.add_text, True))
-        mid = QVBoxLayout()
-        top.addLayout(mid, 1)
+        mid = self.panel(top, QVBoxLayout)
         self.scene = QGraphicsScene(self)
         self.scene.setBackgroundBrush(QColor("black"))
         video = QGraphicsVideoItem()
@@ -518,7 +540,7 @@ class Editor(QMainWindow):
             transport.addWidget(w)
         transport.addStretch()
 
-        side = self.panel(top, QVBoxLayout, 290)
+        side = self.panel(top, QVBoxLayout, 280)
         self.tabs = QTabWidget()
         side.addWidget(self.tabs)
         def page(name):
@@ -593,7 +615,7 @@ class Editor(QMainWindow):
             form.addRow(text, box)
         right.addStretch()
 
-        bottom = self.panel(main, QVBoxLayout)
+        bottom = self.panel(self.vsplit, QVBoxLayout)
         tools = QHBoxLayout()
         bottom.addLayout(tools)
         tools.addWidget(self.label("TIMELINE"))
@@ -618,13 +640,23 @@ class Editor(QMainWindow):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(self.timeline)
-        scroll.setFixedHeight(210)
+        scroll.setMinimumHeight(140)
         bottom.addWidget(scroll)
         for key, fn in [("Space", self.toggle), ("I", lambda: self.mark("start")), ("O", lambda: self.mark("end")),
                         ("S", self.split), ("Delete", self.remove), ("Ctrl+S", self.save_project),
                         ("Ctrl+O", self.open_project), ("Ctrl+Z", self.undo), ("Ctrl+Y", self.redo)]:
             QShortcut(QKeySequence(key), self).activated.connect(fn)
         self.size.currentTextChanged.connect(lambda _: self.render_texts())
+        self.hsplit.setChildrenCollapsible(False)
+        self.vsplit.setChildrenCollapsible(False)
+        self.hsplit.setSizes([240, 740, 300])
+        self.hsplit.setStretchFactor(1, 1)
+        self.vsplit.setSizes([520, 260])
+        self.vsplit.setStretchFactor(0, 1)
+        store = QSettings("Penguin", "Editor")
+        for name, split in (("h", self.hsplit), ("v", self.vsplit)):
+            if store.value(name):
+                split.restoreState(store.value(name))
         self.refresh(-1)
         self.render_texts()
 
@@ -823,7 +855,7 @@ class Editor(QMainWindow):
         frame = QFrame()
         frame.setObjectName("panel")
         if width:
-            frame.setFixedWidth(width)
+            frame.setMinimumWidth(width)
         parent.addWidget(frame)
         return kind(frame)
 
@@ -1085,11 +1117,18 @@ class Editor(QMainWindow):
         self.load([u.toLocalFile() for u in event.mimeData().urls()
                    if u.toLocalFile().lower().endswith(exts)])
 
+    def players_clear(self):
+        for player, out in self.players.values():
+            player.stop()
+            player.deleteLater()
+            out.deleteLater()
+        self.players = {}
+
     def save_project(self):
         path, _ = QFileDialog.getSaveFileName(self, "Salvar", "", "Projeto (*.json)")
         if path:
             with open(path, "w", encoding="utf-8") as f:
-                json.dump({"clips": self.clips, "sounds": self.sounds, "texts": self.texts}, f)
+                json.dump({"version": 2, "clips": self.clips, "sounds": self.sounds, "texts": self.texts}, f)
 
     def open_project(self):
         path, _ = QFileDialog.getOpenFileName(self, "Abrir", "", "Projeto (*.json)")
@@ -1098,8 +1137,11 @@ class Editor(QMainWindow):
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
-            self.clips, self.sounds = data["clips"], data.get("sounds", [])
-            self.texts = data.get("texts", [])
+            data, missing = migrate(data)
+            self.clips, self.sounds, self.texts = data["clips"], data["sounds"], data["texts"]
+            self.players_clear()
+            if missing:
+                QMessageBox.warning(self, "Arquivos não encontrados", "\n".join(missing))
             self.sound = self.tsel = -1
             for c in self.clips:
                 self.remember(c['path'])
@@ -1139,6 +1181,9 @@ class Editor(QMainWindow):
         QMessageBox.information(self, "Exportação", error or "Vídeo exportado com sucesso!")
 
     def closeEvent(self, event):
+        store = QSettings("Penguin", "Editor")
+        store.setValue("h", self.hsplit.saveState())
+        store.setValue("v", self.vsplit.saveState())
         self.cancel()
         if self.job:
             self.job.wait()
